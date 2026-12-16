@@ -2,6 +2,7 @@
 
 #include "Config.h"
 #include "PanTilt.h"
+#include "ESPNow.h"
 
 // ====================================
 // Bedienungshinweise
@@ -11,8 +12,11 @@ static void printHelp()
 {
     Serial.println();
     Serial.println("========================");
-    Serial.println("PAN TILT BEDIENUNG");
+    Serial.println("FREENOVE LAB BEDIENUNG");
     Serial.println("========================");
+
+    Serial.println();
+    Serial.println("SERVOSTEUERUNG");
 
     Serial.println("E = Servo PWM EIN");
     Serial.println("X = Servo PWM AUS");
@@ -26,7 +30,16 @@ static void printHelp()
     Serial.println("C = CENTER");
     Serial.println("B = STOP");
 
-    Serial.println("I = INFORMATION");
+    Serial.println();
+    Serial.println("FUNKSTEUERUNG");
+
+    Serial.println("F = Funkinformationen");
+    Serial.println("R = Funkstatistik RESET");
+
+    Serial.println();
+    Serial.println("SYSTEM");
+
+    Serial.println("I = Gesamtinformation");
     Serial.println("H = HILFE");
 
     Serial.println("========================");
@@ -34,22 +47,18 @@ static void printHelp()
 }
 
 // ====================================
-// Systeminformationen
+// Servo Informationen
 // ====================================
 
-static void printInformation()
+static void printServoInformation()
 {
-    PanTiltStatus s = getPanTiltStatus();
+    PanTiltStatus s =
+        getPanTiltStatus();
 
     Serial.println();
     Serial.println("========================");
     Serial.println("PAN TILT INFORMATION");
     Serial.println("========================");
-
-    Serial.printf(
-        "Version: %s\n",
-        PROJECT_VERSION
-    );
 
     Serial.printf(
         "Initialisiert: %s\n",
@@ -86,13 +95,54 @@ static void printInformation()
         s.moving ? "JA" : "NEIN"
     );
 
+    Serial.println("========================");
+}
+
+// ====================================
+// Gesamtinformationen
+// ====================================
+
+static void printInformation()
+{
+    Serial.println();
+    Serial.println("========================");
+    Serial.println("FREENOVE SYSTEM");
+    Serial.println("========================");
+
+    Serial.printf(
+        "Version: %s\n",
+        PROJECT_VERSION
+    );
+
+    Serial.printf(
+        "CPU: %lu MHz\n",
+        (unsigned long)
+            ESP.getCpuFreqMHz()
+    );
+
+    Serial.printf(
+        "Flash: %lu Bytes\n",
+        (unsigned long)
+            ESP.getFlashChipSize()
+    );
+
     Serial.printf(
         "Freier Heap: %lu Bytes\n",
-        (unsigned long)ESP.getFreeHeap()
+        (unsigned long)
+            ESP.getFreeHeap()
+    );
+
+    Serial.printf(
+        "PSRAM: %lu Bytes\n",
+        (unsigned long)
+            ESP.getPsramSize()
     );
 
     Serial.println("========================");
-    Serial.println();
+
+    printServoInformation();
+
+    printRadioInformation();
 }
 
 // ====================================
@@ -105,15 +155,29 @@ static void processSerial()
     {
         char command = Serial.read();
 
-        if (command >= 'a' && command <= 'z')
-            command = command - 'a' + 'A';
+        if (
+            command >= 'a' &&
+            command <= 'z'
+        )
+        {
+            command =
+                command - 'a' + 'A';
+        }
 
         switch (command)
         {
+            // ------------------------
+            // Servo PWM
+            // ------------------------
+
             case 'E':
 
                 if (!enablePanTilt())
-                    Serial.println("PWM FEHLER");
+                {
+                    Serial.println(
+                        "PWM FEHLER"
+                    );
+                }
 
                 break;
 
@@ -122,42 +186,97 @@ static void processSerial()
                 disablePanTilt();
                 break;
 
+            // ------------------------
+            // PAN
+            // ------------------------
+
             case 'A':
 
-                movePan(-SERVO_COMMAND_STEP);
+                movePan(
+                    -SERVO_COMMAND_STEP
+                );
+
                 break;
 
             case 'D':
 
-                movePan(SERVO_COMMAND_STEP);
+                movePan(
+                    SERVO_COMMAND_STEP
+                );
+
                 break;
+
+            // ------------------------
+            // TILT
+            // ------------------------
 
             case 'W':
 
-                moveTilt(SERVO_COMMAND_STEP);
+                moveTilt(
+                    SERVO_COMMAND_STEP
+                );
+
                 break;
 
             case 'S':
 
-                moveTilt(-SERVO_COMMAND_STEP);
+                moveTilt(
+                    -SERVO_COMMAND_STEP
+                );
+
                 break;
+
+            // ------------------------
+            // CENTER
+            // ------------------------
 
             case 'C':
 
                 centerPanTilt();
                 break;
 
+            // ------------------------
+            // STOP
+            // ------------------------
+
             case 'B':
 
                 stopPanTilt();
+
                 Serial.println("STOP");
 
                 break;
+
+            // ------------------------
+            // Funkinformationen
+            // ------------------------
+
+            case 'F':
+
+                printRadioInformation();
+                break;
+
+            // ------------------------
+            // Funkstatistik RESET
+            // ------------------------
+
+            case 'R':
+
+                resetRadioStatistics();
+                break;
+
+            // ------------------------
+            // Systeminformationen
+            // ------------------------
 
             case 'I':
 
                 printInformation();
                 break;
+
+            // ------------------------
+            // HILFE
+            // ------------------------
 
             case 'H':
 
@@ -192,13 +311,22 @@ void setup()
 
     Serial.println("========================");
 
+    // Servosteuerung
+
     if (!initPanTilt())
     {
         Serial.println(
             "PanTilt Initialisierung FEHLER"
         );
+    }
 
-        return;
+    // Funkkommunikation
+
+    if (!initESPNow())
+    {
+        Serial.println(
+            "ESP-NOW Initialisierung FEHLER"
+        );
     }
 
     printHelp();
@@ -212,7 +340,15 @@ void setup()
 
 void loop()
 {
+    // Funkkommunikation
+
+    updateESPNow();
+
+    // Lokale Bedienung
+
     processSerial();
+
+    // Nicht blockierende Servobewegung
 
     updatePanTilt();
 
