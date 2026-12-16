@@ -1,0 +1,13 @@
+# Name,   Type,  SubType, Offset,   Size,    Flags
+# Partitionstabelle fuer den ESP32-S3 Flash.
+# nvs: speichert kleine dauerhafte Werte, z.B. WLAN/Preferences/Servo-Kalibrierung.
+# otadata: Verwaltungsbereich fuer OTA-Layouts; bleibt auch ohne OTA ueblich.
+# app0: eigentliche Firmware. Die Groesse ist wichtig, weil Kamera-Webserver,
+#       Weboberflaeche und ESP32-Bibliotheken gemeinsam relativ viel Flash brauchen.
+# fr: freier Datenbereich/Reserve aus der Vorlage.
+# coredump: kann Absturzinformationen aufnehmen, wenn Coredumps aktiviert sind.
+nvs,      data,  nvs,     0x9000,   0x5000,
+otadata,  data,  ota,     0xe000,   0x2000,
+app0,     app,   ota_0,   0x10000,  0x3c0000,
+fr,       data,        ,  0x3d0000, 0x20000,
+coredump, data,  coredump,0x3f0000, 0x10000,
