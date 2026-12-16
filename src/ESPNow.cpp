@@ -1,664 +1,101 @@
 #include "ESPNow.h"
 #include "Config.h"
-
+#include "PanTilt.h"
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
-
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
-
-// ====================================
-// Empfangene Nachricht
-// ====================================
-
-struct ReceivedMessage
-{
-    RadioMessage message;
-    uint32_t receivedAt;
+// Wire protocol: existing PING/PONG = 6 bytes; servo packets = 12 bytes.
+enum : uint8_t { SERVO_COMMAND=3, SERVO_ACK=4, SERVO_STATUS_REQUEST=5, SERVO_STATUS=6 };
+enum : uint8_t { CMD_ENABLE=1,CMD_DISABLE,CMD_LEFT,CMD_RIGHT,CMD_UP,CMD_DOWN,CMD_CENTER,CMD_STOP };
+enum : uint8_t { FLAG_ENABLED=1,FLAG_MOVING=2,FLAG_INITIALIZED=4,FLAG_ACCEPTED=8 };
+struct __attribute__((packed)) ServoPacket {
+ uint8_t type; uint32_t number; uint8_t mode; uint8_t command;
+ int16_t pan,tilt; uint8_t flags;
 };
-
-// ====================================
-// Warteschlange
-// ====================================
-
-static QueueHandle_t receiveQueue = nullptr;
-
-// ====================================
-// Funkstatus
-// ====================================
-
-static RadioStatus radioStatus = {};
-
-static RadioMode currentMode =
-    MODE_STANDARD;
-
-// ====================================
-// Fehlerpruefung
-// ====================================
-
-static bool checkResult(
-    const char* text,
-    esp_err_t result
-)
-{
-    if (result == ESP_OK)
-    {
-        Serial.printf(
-            "%s: OK\n",
-            text
-        );
-
-        return true;
-    }
-
-    Serial.printf(
-        "%s: FEHLER %s\n",
-        text,
-        esp_err_to_name(result)
-    );
-
-    return false;
+static_assert(sizeof(ServoPacket)==12,"ServoPacket size");
+struct Rx { uint8_t len; uint8_t data[12]; uint32_t time; };
+static QueueHandle_t queue=nullptr;
+static RadioStatus st={};
+static RadioMode mode=MODE_STANDARD;
+static bool remoteMotion=false, cached=false;
+static ServoPacket lastReply={};
+RadioMode getRadioMode(){return mode;}
+const char* getRadioModeName(){return mode==MODE_LR250?"LR-250":"STANDARD";}
+RadioStatus getRadioStatus(){return st;}
+static bool check(const char* label,esp_err_t e){Serial.printf("%s: %s\n",label,esp_err_to_name(e));return e==ESP_OK;}
+static bool apply(RadioMode m){
+ if(!check("Funkrate",esp_wifi_config_espnow_rate(WIFI_IF_STA,m==MODE_LR250?WIFI_PHY_RATE_LORA_250K:WIFI_PHY_RATE_1M_L)))return false;
+ if(mode!=m)st.modeChanges++;
+ mode=m;st.mode=m;Serial.printf("Funkmodus: %s\n",getRadioModeName());return true;
 }
-
-// ====================================
-// Funkmodus abrufen
-// ====================================
-
-RadioMode getRadioMode()
-{
-    return currentMode;
+static void receive(const uint8_t* mac,const uint8_t* data,int len){
+ if(!mac||!data||!queue||memcmp(mac,CONTROLLER_MAC,6)||(len!=6&&len!=12))return;
+ Rx r={};r.len=len;r.time=millis();memcpy(r.data,data,len);xQueueSend(queue,&r,0);
 }
-
-const char* getRadioModeName()
-{
-    if (currentMode == MODE_LR250)
-        return "LR-250";
-
-    return "STANDARD";
+static bool send(const void* data,size_t n){
+ esp_err_t e=esp_now_send(CONTROLLER_MAC,(const uint8_t*)data,n);
+ if(e!=ESP_OK){st.sendErrors++;Serial.printf("Sendefehler: %s\n",esp_err_to_name(e));return false;}return true;
 }
-
-// ====================================
-// Funkmodus einstellen
-// ====================================
-
-static bool applyRadioMode(
-    RadioMode mode
-)
-{
-    wifi_phy_rate_t rate;
-
-    if (mode == MODE_LR250)
-    {
-        rate = WIFI_PHY_RATE_LORA_250K;
-    }
-    else if (mode == MODE_STANDARD)
-    {
-        rate = WIFI_PHY_RATE_1M_L;
-    }
-    else
-    {
-        return false;
-    }
-
-    esp_err_t result =
-        esp_wifi_config_espnow_rate(
-            WIFI_IF_STA,
-            rate
-        );
-
-    if (result != ESP_OK)
-    {
-        Serial.printf(
-            "Funkmodus FEHLER: %s\n",
-            esp_err_to_name(result)
-        );
-
-        return false;
-    }
-
-    if (mode != currentMode)
-    {
-        radioStatus.modeChanges++;
-    }
-
-    currentMode = mode;
-
-    radioStatus.mode = mode;
-
-    Serial.print("Funkmodus: ");
-    Serial.println(getRadioModeName());
-
-    return true;
+static void ping(const Rx& r){
+ RadioMessage p;memcpy(&p,r.data,sizeof(p));
+ if(p.type!=MSG_PING||p.mode>MODE_LR250)return;
+ st.receivedPings++;st.lastPingNumber=p.number;st.lastPingTime=r.time;
+ if(mode!=(RadioMode)p.mode&&!apply((RadioMode)p.mode))return;
+ if(!st.connected)Serial.println("CONTROLLER VERBUNDEN");
+ st.connected=true;p.type=MSG_PONG;
+ if(send(&p,sizeof(p))){st.sentPongs++;Serial.printf("%s | PONG: %lu\n",getRadioModeName(),(unsigned long)p.number);}
 }
-
-// ====================================
-// Empfangs-Callback
-// ====================================
-
-static void onDataReceived(
-    const uint8_t* mac,
-    const uint8_t* data,
-    int len
-)
-{
-    if (!mac || !data || !receiveQueue)
-        return;
-
-    // Nur Nachrichten vom Controller
-
-    if (
-        memcmp(
-            mac,
-            CONTROLLER_MAC,
-            6
-        ) != 0
-    )
-        return;
-
-    // Nachrichtenlaenge pruefen
-
-    if (len != sizeof(RadioMessage))
-        return;
-
-    ReceivedMessage received = {};
-
-    memcpy(
-        &received.message,
-        data,
-        sizeof(RadioMessage)
-    );
-
-    received.receivedAt = millis();
-
-    // Verarbeitung erfolgt spaeter
-    // in der normalen Hauptschleife
-
-    xQueueSend(
-        receiveQueue,
-        &received,
-        0
-    );
+static ServoPacket reply(const ServoPacket& p,bool accepted){
+ PanTiltStatus s=getPanTiltStatus();ServoPacket a={};
+ a.type=p.type==SERVO_STATUS_REQUEST?SERVO_STATUS:SERVO_ACK;
+ a.number=p.number;a.mode=mode;a.command=p.command;a.pan=s.pan;a.tilt=s.tilt;
+ a.flags=(s.enabled?FLAG_ENABLED:0)|(s.moving|| (s.enabled&&(s.pan!=s.targetPan||s.tilt!=s.targetTilt))?FLAG_MOVING:0)|(s.initialized?FLAG_INITIALIZED:0)|(accepted?FLAG_ACCEPTED:0);
+ return a;
 }
-
-// ====================================
-// PONG senden
-// ====================================
-
-static void sendPong(
-    uint32_t number
-)
-{
-    RadioMessage response = {};
-
-    response.type = MSG_PONG;
-    response.number = number;
-    response.mode = currentMode;
-
-    esp_err_t result = esp_now_send(
-        CONTROLLER_MAC,
-        reinterpret_cast<uint8_t*>(
-            &response
-        ),
-        sizeof(response)
-    );
-
-    if (result == ESP_OK)
-    {
-        radioStatus.sentPongs++;
-
-        Serial.printf(
-            "%s | PONG: %lu\n",
-            getRadioModeName(),
-            (unsigned long)number
-        );
-    }
-    else
-    {
-        radioStatus.sendErrors++;
-
-        Serial.printf(
-            "PONG FEHLER: %s\n",
-            esp_err_to_name(result)
-        );
-    }
+static void servo(const Rx& r){
+ ServoPacket p;memcpy(&p,r.data,sizeof(p));
+ if((p.type!=SERVO_COMMAND&&p.type!=SERVO_STATUS_REQUEST)||p.mode!=mode||!st.connected||millis()-st.lastPingTime>=CONNECTION_TIMEOUT_MS)return;
+ // A retry gets the original acknowledgement, never a second movement.
+ if(cached&&p.number==lastReply.number){send(&lastReply,sizeof(lastReply));return;}
+ bool ok=true;PanTiltStatus s=getPanTiltStatus();
+ if(p.type==SERVO_COMMAND){
+  if(!s.initialized)ok=false;
+  else switch(p.command){
+   case CMD_ENABLE: ok=enablePanTilt();break;
+   case CMD_DISABLE: disablePanTilt();remoteMotion=false;break;
+   case CMD_STOP: stopPanTilt();remoteMotion=false;break;
+   case CMD_LEFT: case CMD_RIGHT: case CMD_UP: case CMD_DOWN: case CMD_CENTER:
+    if(!s.enabled){ok=false;break;}
+    if(p.command==CMD_LEFT)movePan(-SERVO_COMMAND_STEP);
+    if(p.command==CMD_RIGHT)movePan(SERVO_COMMAND_STEP);
+    if(p.command==CMD_UP)moveTilt(SERVO_COMMAND_STEP);
+    if(p.command==CMD_DOWN)moveTilt(-SERVO_COMMAND_STEP);
+    if(p.command==CMD_CENTER)centerPanTilt();
+    remoteMotion=true;break;
+   default:ok=false;break;
+  }
+  Serial.printf("SERVO %lu CMD %u: %s\n",(unsigned long)p.number,p.command,ok?"OK":"ABGELEHNT");
+ }
+ lastReply=reply(p,ok);cached=true;send(&lastReply,sizeof(lastReply));
 }
-
-// ====================================
-// PING verarbeiten
-// ====================================
-
-static void processPing(
-    const ReceivedMessage& received
-)
-{
-    const RadioMessage& message =
-        received.message;
-
-    if (message.type != MSG_PING)
-        return;
-
-    if (
-        message.mode != MODE_STANDARD &&
-        message.mode != MODE_LR250
-    )
-        return;
-
-    radioStatus.receivedPings++;
-
-    radioStatus.lastPingNumber =
-        message.number;
-
-    radioStatus.lastPingTime =
-        received.receivedAt;
-
-    // Vom Controller angeforderten
-    // Funkmodus uebernehmen
-
-    RadioMode requestedMode =
-        static_cast<RadioMode>(
-            message.mode
-        );
-
-    if (requestedMode != currentMode)
-    {
-        Serial.println();
-        Serial.println(
-            "FUNKMODUSWECHSEL ANGEFORDERT"
-        );
-
-        if (!applyRadioMode(requestedMode))
-        {
-            radioStatus.sendErrors++;
-            return;
-        }
-
-        Serial.println(
-            "FUNKMODUS UEBERNOMMEN"
-        );
-    }
-
-    if (!radioStatus.connected)
-    {
-        radioStatus.connected = true;
-
-        Serial.println();
-        Serial.println(
-            "CONTROLLER VERBUNDEN"
-        );
-    }
-
-    // Antwort im angeforderten Modus
-
-    sendPong(message.number);
+static void cleanup(bool started){if(started)esp_now_deinit();if(queue){vQueueDelete(queue);queue=nullptr;}st.initialized=false;}
+bool initESPNow(){
+ st={};WiFi.mode(WIFI_STA);WiFi.disconnect();delay(200);
+ uint8_t mac[6];WiFi.macAddress(mac);Serial.println(WiFi.macAddress());
+ if(memcmp(mac,FREENOVE_MAC,6)){Serial.println("Falsches Zielgeraet");return false;}
+ if(!check("Power Save AUS",esp_wifi_set_ps(WIFI_PS_NONE))||!check("STANDARD + LR",esp_wifi_set_protocol(WIFI_IF_STA,WIFI_PROTOCOL_11B|WIFI_PROTOCOL_11G|WIFI_PROTOCOL_11N|WIFI_PROTOCOL_LR))||!check("Funkkanal",esp_wifi_set_channel(WIFI_CHANNEL,WIFI_SECOND_CHAN_NONE)))return false;
+ queue=xQueueCreate(ESP_NOW_QUEUE_LENGTH,sizeof(Rx));if(!queue)return false;
+ if(!check("ESP-NOW",esp_now_init())){cleanup(false);return false;}
+ esp_now_peer_info_t peer={};memcpy(peer.peer_addr,CONTROLLER_MAC,6);peer.channel=WIFI_CHANNEL;peer.ifidx=WIFI_IF_STA;
+ if(!check("Peer",esp_now_add_peer(&peer))||!check("Empfang",esp_now_register_recv_cb(receive))||!apply(MODE_STANDARD)){cleanup(true);return false;}
+ st.initialized=true;Serial.println("ESP-NOW V0.9.4a4 bereit (Freenove)");return true;
 }
-
-// ====================================
-// Warteschlange verarbeiten
-// ====================================
-
-static void processMessages()
-{
-    ReceivedMessage received;
-
-    while (
-        receiveQueue &&
-        xQueueReceive(
-            receiveQueue,
-            &received,
-            0
-        ) == pdTRUE
-    )
-    {
-        processPing(received);
-    }
+void updateESPNow(){
+ if(!st.initialized)return;
+ Rx r;while(xQueueReceive(queue,&r,0)==pdTRUE){if(r.len==6)ping(r);else servo(r);}
+ if(st.connected&&millis()-st.lastPingTime>=CONNECTION_TIMEOUT_MS){st.connected=false;Serial.println("CONTROLLER OFFLINE");if(remoteMotion){stopPanTilt();remoteMotion=false;Serial.println("FERNBEWEGUNG STOP; PWM bleibt unveraendert");}}
 }
-
-// ====================================
-// Verbindung ueberwachen
-// ====================================
-
-static void checkConnection()
-{
-    if (!radioStatus.connected)
-        return;
-
-    uint32_t now = millis();
-
-    if (
-        now - radioStatus.lastPingTime
-        >= CONNECTION_TIMEOUT_MS
-    )
-    {
-        radioStatus.connected = false;
-
-        Serial.println();
-        Serial.println(
-            "CONTROLLER OFFLINE"
-        );
-
-        Serial.print(
-            "Funkmodus bleibt: "
-        );
-
-        Serial.println(
-            getRadioModeName()
-        );
-    }
-}
-
-// ====================================
-// Initialisierung bereinigen
-// ====================================
-
-static void cleanupESPNow(
-    bool espNowStarted
-)
-{
-    if (espNowStarted)
-    {
-        esp_now_deinit();
-    }
-
-    if (receiveQueue)
-    {
-        vQueueDelete(receiveQueue);
-
-        receiveQueue = nullptr;
-    }
-
-    radioStatus.initialized = false;
-    radioStatus.connected = false;
-}
-
-// ====================================
-// ESP-NOW initialisieren
-// ====================================
-
-bool initESPNow()
-{
-    radioStatus = {};
-
-    Serial.println();
-    Serial.println("========================");
-    Serial.println("ESP-NOW INITIALISIERUNG");
-    Serial.println("========================");
-
-    // WLAN Station Mode
-
-    WiFi.mode(WIFI_STA);
-
-    WiFi.disconnect();
-
-    delay(200);
-
-    // Eigene MAC-Adresse pruefen
-
-    uint8_t ownMAC[6];
-
-    WiFi.macAddress(ownMAC);
-
-    Serial.print("Eigene MAC: ");
-    Serial.println(WiFi.macAddress());
-
-    if (
-        memcmp(
-            ownMAC,
-            FREENOVE_MAC,
-            6
-        ) != 0
-    )
-    {
-        Serial.println(
-            "FEHLER: Falsches Zielgeraet"
-        );
-
-        return false;
-    }
-
-    // Energiesparmodus deaktivieren
-
-    if (!checkResult(
-        "Power Save AUS",
-        esp_wifi_set_ps(
-            WIFI_PS_NONE
-        )
-    ))
-        return false;
-
-    // STANDARD und LR empfangen
-
-    uint8_t protocol =
-        WIFI_PROTOCOL_11B |
-        WIFI_PROTOCOL_11G |
-        WIFI_PROTOCOL_11N |
-        WIFI_PROTOCOL_LR;
-
-    if (!checkResult(
-        "STANDARD + LR",
-        esp_wifi_set_protocol(
-            WIFI_IF_STA,
-            protocol
-        )
-    ))
-        return false;
-
-    // Funkkanal
-
-    if (!checkResult(
-        "Funkkanal",
-        esp_wifi_set_channel(
-            WIFI_CHANNEL,
-            WIFI_SECOND_CHAN_NONE
-        )
-    ))
-        return false;
-
-    // Empfangswarteschlange
-
-    receiveQueue = xQueueCreate(
-        ESP_NOW_QUEUE_LENGTH,
-        sizeof(ReceivedMessage)
-    );
-
-    if (!receiveQueue)
-    {
-        Serial.println(
-            "FEHLER: Empfangsqueue"
-        );
-
-        return false;
-    }
-
-    // ESP-NOW starten
-
-    if (!checkResult(
-        "ESP-NOW",
-        esp_now_init()
-    ))
-    {
-        cleanupESPNow(false);
-
-        return false;
-    }
-
-    // Controller registrieren
-
-    esp_now_peer_info_t peer = {};
-
-    memcpy(
-        peer.peer_addr,
-        CONTROLLER_MAC,
-        6
-    );
-
-    peer.channel = WIFI_CHANNEL;
-
-    peer.ifidx = WIFI_IF_STA;
-
-    peer.encrypt = false;
-
-    if (!checkResult(
-        "Controller registrieren",
-        esp_now_add_peer(&peer)
-    ))
-    {
-        cleanupESPNow(true);
-
-        return false;
-    }
-
-    // Empfangsfunktion
-
-    if (!checkResult(
-        "Empfang registrieren",
-        esp_now_register_recv_cb(
-            onDataReceived
-        )
-    ))
-    {
-        cleanupESPNow(true);
-
-        return false;
-    }
-
-    // Start im STANDARD-Modus
-
-    if (!applyRadioMode(
-        MODE_STANDARD
-    ))
-    {
-        cleanupESPNow(true);
-
-        return false;
-    }
-
-    radioStatus.initialized = true;
-
-    Serial.println(
-        "Partner: 14:C1:9F:D2:11:E8"
-    );
-
-    Serial.printf(
-        "Funkkanal: %d\n",
-        WIFI_CHANNEL
-    );
-
-    Serial.println(
-        "ESP-NOW bereit"
-    );
-
-    Serial.println("========================");
-    Serial.println();
-
-    return true;
-}
-
-// ====================================
-// Laufende Verarbeitung
-// ====================================
-
-void updateESPNow()
-{
-    if (!radioStatus.initialized)
-        return;
-
-    processMessages();
-
-    checkConnection();
-}
-
-// ====================================
-// Status abrufen
-// ====================================
-
-RadioStatus getRadioStatus()
-{
-    return radioStatus;
-}
-
-// ====================================
-// Statistik zuruecksetzen
-// ====================================
-
-void resetRadioStatistics()
-{
-    radioStatus.receivedPings = 0;
-
-    radioStatus.sentPongs = 0;
-
-    radioStatus.sendErrors = 0;
-
-    radioStatus.modeChanges = 0;
-
-    Serial.println(
-        "Funkstatistik RESET"
-    );
-}
-
-// ====================================
-// Funkinformationen
-// ====================================
-
-void printRadioInformation()
-{
-    Serial.println();
-    Serial.println("========================");
-    Serial.println("ESP-NOW INFORMATION");
-    Serial.println("========================");
-
-    Serial.printf(
-        "Initialisiert: %s\n",
-        radioStatus.initialized
-            ? "JA"
-            : "NEIN"
-    );
-
-    Serial.printf(
-        "Verbindung: %s\n",
-        radioStatus.connected
-            ? "AKTIV"
-            : "OFFLINE"
-    );
-
-    Serial.print("Funkmodus: ");
-    Serial.println(getRadioModeName());
-
-    Serial.printf(
-        "Kanal: %d\n",
-        WIFI_CHANNEL
-    );
-
-    Serial.printf(
-        "PING empfangen: %lu\n",
-        (unsigned long)
-            radioStatus.receivedPings
-    );
-
-    Serial.printf(
-        "PONG zum Senden angenommen: %lu\n",
-        (unsigned long)
-            radioStatus.sentPongs
-    );
-
-    Serial.printf(
-        "Sendefehler: %lu\n",
-        (unsigned long)
-            radioStatus.sendErrors
-    );
-
-    Serial.printf(
-        "Moduswechsel: %lu\n",
-        (unsigned long)
-            radioStatus.modeChanges
-    );
-
-    Serial.printf(
-        "Letzter PING: %lu\n",
-        (unsigned long)
-            radioStatus.lastPingNumber
-    );
-
-    Serial.println("========================");
-    Serial.println();
-}
+void resetRadioStatistics(){st.receivedPings=st.sentPongs=st.sendErrors=st.modeChanges=0;Serial.println("Funkstatistik RESET");}
+void printRadioInformation(){Serial.printf("ESP-NOW V0.9.4a4 | Init: %s | %s | %s | CH:%d\nPING: %lu | PONG angenommen: %lu | Fehler: %lu | Wechsel: %lu\n",st.initialized?"JA":"NEIN",st.connected?"AKTIV":"OFFLINE",getRadioModeName(),WIFI_CHANNEL,(unsigned long)st.receivedPings,(unsigned long)st.sentPongs,(unsigned long)st.sendErrors,(unsigned long)st.modeChanges);}
