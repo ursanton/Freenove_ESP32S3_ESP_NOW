@@ -21,7 +21,7 @@ struct Rx { uint8_t len; uint8_t data[12]; uint32_t time; };
 static QueueHandle_t queue=nullptr;
 static RadioStatus st={};
 static RadioMode mode=MODE_STANDARD;
-static bool remoteMotion=false, cached=false;
+static bool servoLinkExpired=false, cached=false;
 static ServoPacket lastReply={};
 RadioMode getRadioMode(){return mode;}
 const char* getRadioModeName(){return mode==MODE_LR250?"LR-250":"STANDARD";}
@@ -40,13 +40,21 @@ static bool send(const void* data,size_t n){
  esp_err_t e=esp_now_send(CONTROLLER_MAC,(const uint8_t*)data,n);
  if(e!=ESP_OK){st.sendErrors++;Serial.printf("Sendefehler: %s\n",esp_err_to_name(e));return false;}return true;
 }
+// Independent local servo watchdog. Radio/JPEG keep their original timeout.
+static void serviceServoLink(){
+ if(st.connected && !servoLinkExpired && millis()-st.lastPingTime>=SERVO_LINK_TIMEOUT_MS){
+  servoLinkExpired=true;
+  stopPanTilt(); // also cancels a pending PARK/PWM OFF
+  Serial.println("SERVO FUNKAUSFALL: STOP; PWM bleibt unveraendert");
+ }
+}
 static void ping(const Rx& r){
  RadioMessage p;memcpy(&p,r.data,sizeof(p));
- if(p.type!=MSG_PING||p.mode>MODE_LR250)return;
+ if(p.type!=MSG_PING||p.mode>MODE_LR250||millis()-r.time>=SERVO_LINK_TIMEOUT_MS)return;
  st.receivedPings++;st.lastPingNumber=p.number;st.lastPingTime=r.time;
  if(mode!=(RadioMode)p.mode&&!apply((RadioMode)p.mode))return;
  if(!st.connected)Serial.println("CONTROLLER VERBUNDEN");
- st.connected=true;p.type=MSG_PONG;
+ st.connected=true;servoLinkExpired=false;p.type=MSG_PONG;
  if(send(&p,sizeof(p))){st.sentPongs++;Serial.printf("%s | PONG: %lu\n",getRadioModeName(),(unsigned long)p.number);}
 }
 static ServoPacket reply(const ServoPacket& p,bool accepted){
@@ -58,7 +66,7 @@ static ServoPacket reply(const ServoPacket& p,bool accepted){
 }
 static void servo(const Rx& r){
  ServoPacket p;memcpy(&p,r.data,sizeof(p));
- if((p.type!=SERVO_COMMAND&&p.type!=SERVO_STATUS_REQUEST)||p.mode!=mode||!st.connected||millis()-st.lastPingTime>=CONNECTION_TIMEOUT_MS)return;
+ if((p.type!=SERVO_COMMAND&&p.type!=SERVO_STATUS_REQUEST)||p.mode!=mode||!st.connected||servoLinkExpired||millis()-st.lastPingTime>=SERVO_LINK_TIMEOUT_MS||millis()-r.time>=SERVO_LINK_TIMEOUT_MS)return;
  // A retry gets the original acknowledgement, never a second movement.
  if(cached&&p.number==lastReply.number){send(&lastReply,sizeof(lastReply));return;}
  bool ok=true;PanTiltStatus s=getPanTiltStatus();
@@ -66,16 +74,16 @@ static void servo(const Rx& r){
   if(!s.initialized)ok=false;
   else switch(p.command){
    case CMD_ENABLE: ok=enablePanTilt();break;
-   case CMD_DISABLE: disablePanTilt();remoteMotion=false;break;
-   case CMD_STOP: stopPanTilt();remoteMotion=false;break;
+   case CMD_DISABLE: disablePanTilt();break;
+   case CMD_STOP: stopPanTilt();break;
    case CMD_LEFT: case CMD_RIGHT: case CMD_UP: case CMD_DOWN: case CMD_CENTER:
-    if(!s.enabled){ok=false;break;}
+    if(!s.enabled||s.parking){ok=false;break;}
     if(p.command==CMD_LEFT)movePan(-SERVO_COMMAND_STEP);
     if(p.command==CMD_RIGHT)movePan(SERVO_COMMAND_STEP);
-    if(p.command==CMD_UP)moveTilt(SERVO_COMMAND_STEP);
-    if(p.command==CMD_DOWN)moveTilt(-SERVO_COMMAND_STEP);
+    if(p.command==CMD_UP)moveTilt(-SERVO_COMMAND_STEP);
+    if(p.command==CMD_DOWN)moveTilt(SERVO_COMMAND_STEP);
     if(p.command==CMD_CENTER)centerPanTilt();
-    remoteMotion=true;break;
+    break;
    default:ok=false;break;
   }
   Serial.printf("SERVO %lu CMD %u: %s\n",(unsigned long)p.number,p.command,ok?"OK":"ABGELEHNT");
@@ -84,7 +92,7 @@ static void servo(const Rx& r){
 }
 static void cleanup(bool started){if(started)esp_now_deinit();if(queue){vQueueDelete(queue);queue=nullptr;}st.initialized=false;}
 bool initESPNow(){
- st={};WiFi.mode(WIFI_STA);WiFi.disconnect();delay(200);
+ st={};servoLinkExpired=false;cached=false;WiFi.mode(WIFI_STA);WiFi.disconnect();delay(200);
  uint8_t mac[6];WiFi.macAddress(mac);Serial.println(WiFi.macAddress());
  if(memcmp(mac,FREENOVE_MAC,6)){Serial.println("Falsches Zielgeraet");return false;}
  if(!check("Power Save AUS",esp_wifi_set_ps(WIFI_PS_NONE))||!check("STANDARD + LR",esp_wifi_set_protocol(WIFI_IF_STA,WIFI_PROTOCOL_11B|WIFI_PROTOCOL_11G|WIFI_PROTOCOL_11N|WIFI_PROTOCOL_LR))||!check("Funkkanal",esp_wifi_set_channel(WIFI_CHANNEL,WIFI_SECOND_CHAN_NONE)))return false;
@@ -92,12 +100,14 @@ bool initESPNow(){
  if(!check("ESP-NOW",esp_now_init())){cleanup(false);return false;}
  esp_now_peer_info_t peer={};memcpy(peer.peer_addr,CONTROLLER_MAC,6);peer.channel=WIFI_CHANNEL;peer.ifidx=WIFI_IF_STA;
  if(!check("Peer",esp_now_add_peer(&peer))||!check("Empfang",esp_now_register_recv_cb(receive))||!apply(MODE_STANDARD)){cleanup(true);return false;}
- st.initialized=true;Serial.println("ESP-NOW V0.9.6b bereit (Freenove)");return true;
+ st.initialized=true;Serial.println("ESP-NOW V0.9.7b bereit (Freenove)");return true;
 }
 void updateESPNow(){
  if(!st.initialized)return;
- Rx r;while(xQueueReceive(queue,&r,0)==pdTRUE){if(r.len==6)ping(r);else if(r.len==12)servo(r);else handleJpegRequest(r.data,r.len,mode,st.connected&&millis()-st.lastPingTime<CONNECTION_TIMEOUT_MS);}
- if(st.connected&&millis()-st.lastPingTime>=CONNECTION_TIMEOUT_MS){st.connected=false;Serial.println("CONTROLLER OFFLINE");if(remoteMotion){stopPanTilt();remoteMotion=false;Serial.println("FERNBEWEGUNG STOP; PWM bleibt unveraendert");}}
+ serviceServoLink();
+ Rx r;while(xQueueReceive(queue,&r,0)==pdTRUE){serviceServoLink();if(r.len==6)ping(r);else if(r.len==12)servo(r);else handleJpegRequest(r.data,r.len,mode,st.connected&&millis()-st.lastPingTime<CONNECTION_TIMEOUT_MS);}
+ serviceServoLink();
+ if(st.connected&&millis()-st.lastPingTime>=CONNECTION_TIMEOUT_MS){st.connected=false;Serial.println("CONTROLLER OFFLINE");}
 }
 void resetRadioStatistics(){st.receivedPings=st.sentPongs=st.sendErrors=st.modeChanges=0;Serial.println("Funkstatistik RESET");}
-void printRadioInformation(){Serial.printf("ESP-NOW V0.9.6b | Init: %s | %s | %s | CH:%d\nPING: %lu | PONG angenommen: %lu | Fehler: %lu | Wechsel: %lu\n",st.initialized?"JA":"NEIN",st.connected?"AKTIV":"OFFLINE",getRadioModeName(),WIFI_CHANNEL,(unsigned long)st.receivedPings,(unsigned long)st.sentPongs,(unsigned long)st.sendErrors,(unsigned long)st.modeChanges);}
+void printRadioInformation(){Serial.printf("ESP-NOW V0.9.7b | Init: %s | %s | %s | CH:%d\nPING: %lu | PONG angenommen: %lu | Fehler: %lu | Wechsel: %lu\n",st.initialized?"JA":"NEIN",st.connected?"AKTIV":"OFFLINE",getRadioModeName(),WIFI_CHANNEL,(unsigned long)st.receivedPings,(unsigned long)st.sentPongs,(unsigned long)st.sendErrors,(unsigned long)st.modeChanges);}

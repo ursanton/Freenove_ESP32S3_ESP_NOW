@@ -10,7 +10,7 @@ static uint8_t localQuality=JpegWire::QUALITY_NORMAL;
 static void printHelp() {
     Serial.println("\nSERIELLE BEDIENUNG");
     Serial.println("E = Servos EIN");
-    Serial.println("X = Servos AUS");
+    Serial.println("X = Mitte 90/90, danach PWM AUS");
     Serial.println("A/D = PAN links/rechts");
     Serial.println("W/S = TILT hoch/runter");
     Serial.println("C = Mitte");
@@ -45,11 +45,11 @@ static void processSerial() {
         if (c >= 'a' && c <= 'z') c -= ('a' - 'A');
         switch (c) {
             case 'E': Serial.println(enablePanTilt() ? "SERVOS EIN" : "SERVO FEHLER"); break;
-            case 'X': disablePanTilt(); Serial.println("SERVOS AUS"); break;
+            case 'X': disablePanTilt(); break;
             case 'A': movePan(-SERVO_COMMAND_STEP); break;
             case 'D': movePan(SERVO_COMMAND_STEP); break;
-            case 'W': moveTilt(SERVO_COMMAND_STEP); break;
-            case 'S': moveTilt(-SERVO_COMMAND_STEP); break;
+            case 'W': moveTilt(-SERVO_COMMAND_STEP); break;
+            case 'S': moveTilt(SERVO_COMMAND_STEP); break;
             case 'C': centerPanTilt(); break;
             case 'B': stopPanTilt(); break;
             case 'F': printRadioInformation(); break;

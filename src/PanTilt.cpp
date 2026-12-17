@@ -10,6 +10,9 @@
 static PanTiltStatus status = {};
 
 static uint32_t lastStep = 0;
+static uint32_t settledAt = 0;
+static bool settling = false;
+static void powerOffNow();
 
 // ====================================
 // Winkel in Pulsbreite umrechnen
@@ -73,11 +76,11 @@ bool initPanTilt()
 {
     status = {};
 
-    status.pan = SERVO_START_ANGLE;
-    status.tilt = SERVO_START_ANGLE;
-
-    status.targetPan = SERVO_START_ANGLE;
-    status.targetTilt = SERVO_START_ANGLE;
+    status.pan = constrain(PAN_START_ANGLE, PAN_MIN_ANGLE, PAN_MAX_ANGLE);
+    status.tilt = constrain(TILT_START_ANGLE, TILT_MIN_ANGLE, TILT_MAX_ANGLE);
+    status.targetPan = status.pan;
+    status.targetTilt = status.tilt;
+    settling = false;
 
     // PWM Parameter
 
@@ -131,8 +134,12 @@ bool initPanTilt()
     status.moving = false;
 
     Serial.println("PanTilt initialisiert");
-    Serial.println("Servo PWM ausgeschaltet");
-
+    if (!enablePanTilt())
+    {
+        Serial.println("START PWM FEHLER");
+        return false;
+    }
+    Serial.printf("START: PAN=%d TILT=%d | PWM EIN\n",status.pan,status.tilt);
     return true;
 }
 
@@ -145,22 +152,19 @@ bool enablePanTilt()
     if (!status.initialized)
         return false;
 
+    if (status.parking)
+        return false;
     if (status.enabled)
         return true;
 
-    mcpwm_set_duty_in_us(
-        MCPWM_UNIT_0,
-        MCPWM_TIMER_0,
-        MCPWM_OPR_A,
-        angleToPulse(status.pan)
-    );
-
-    mcpwm_set_duty_in_us(
-        MCPWM_UNIT_0,
-        MCPWM_TIMER_1,
-        MCPWM_OPR_A,
-        angleToPulse(status.tilt)
-    );
+    if (mcpwm_set_duty_in_us(MCPWM_UNIT_0, MCPWM_TIMER_0, MCPWM_OPR_A,
+                             angleToPulse(status.pan)) != ESP_OK ||
+        mcpwm_set_duty_in_us(MCPWM_UNIT_0, MCPWM_TIMER_1, MCPWM_OPR_A,
+                             angleToPulse(status.tilt)) != ESP_OK)
+    {
+        powerOffNow();
+        return false;
+    }
 
     if (
         mcpwm_gpio_init(
@@ -169,7 +173,10 @@ bool enablePanTilt()
             SERVO_PAN_PIN
         ) != ESP_OK
     )
+    {
+        powerOffNow();
         return false;
+    }
 
     if (
         mcpwm_gpio_init(
@@ -179,11 +186,13 @@ bool enablePanTilt()
         ) != ESP_OK
     )
     {
-        disablePanTilt();
+        powerOffNow();
         return false;
     }
 
     status.enabled = true;
+    status.targetPan = status.pan;
+    status.targetTilt = status.tilt;
 
     lastStep = millis();
 
@@ -196,7 +205,7 @@ bool enablePanTilt()
 // PWM ausschalten
 // ====================================
 
-void disablePanTilt()
+static void powerOffNow()
 {
     stopPanTilt();
 
@@ -219,17 +228,33 @@ void disablePanTilt()
     Serial.println("Servo PWM AUS");
 }
 
+void disablePanTilt()
+{
+    if (!status.initialized || !status.enabled || status.parking)
+        return;
+
+    // Park first; never block the radio or camera while moving.
+    status.targetPan = constrain(SERVO_CENTER_ANGLE,PAN_MIN_ANGLE,PAN_MAX_ANGLE);
+    status.targetTilt = constrain(SERVO_CENTER_ANGLE,TILT_MIN_ANGLE,TILT_MAX_ANGLE);
+    status.parking = true;
+    status.moving = true;
+    settling = false;
+    Serial.println("PWM AUS angefordert: fahre Mitte 90/90");
+}
+
 // ====================================
 // PAN Zielwinkel
 // ====================================
 
 void setPanAngle(int angle)
 {
+    if (!status.initialized || !status.enabled || status.parking) return;
     status.targetPan = constrain(
         angle,
         PAN_MIN_ANGLE,
         PAN_MAX_ANGLE
     );
+    status.moving = status.pan != status.targetPan || status.tilt != status.targetTilt;
 }
 
 // ====================================
@@ -238,11 +263,13 @@ void setPanAngle(int angle)
 
 void setTiltAngle(int angle)
 {
+    if (!status.initialized || !status.enabled || status.parking) return;
     status.targetTilt = constrain(
         angle,
         TILT_MIN_ANGLE,
         TILT_MAX_ANGLE
     );
+    status.moving = status.pan != status.targetPan || status.tilt != status.targetTilt;
 }
 
 // ====================================
@@ -275,9 +302,10 @@ void moveTilt(int delta)
 
 void centerPanTilt()
 {
+    if (!status.enabled || status.parking) return;
     setPanTilt(
-        SERVO_START_ANGLE,
-        SERVO_START_ANGLE
+        SERVO_CENTER_ANGLE,
+        SERVO_CENTER_ANGLE
     );
 
     Serial.println("CENTER");
@@ -289,6 +317,8 @@ void centerPanTilt()
 
 void stopPanTilt()
 {
+    status.parking = false;
+    settling = false;
     status.targetPan = status.pan;
     status.targetTilt = status.tilt;
 
@@ -367,11 +397,23 @@ void updatePanTilt()
         writeTilt(status.tilt);
     }
 
-    // Bewegungsstatus
+    bool atTarget = status.pan == status.targetPan && status.tilt == status.targetTilt;
+    if (status.parking && atTarget)
+    {
+        if (!settling)
+        {
+            settling = true;
+            settledAt = now;
+            Serial.println("MITTE erreicht (Sollwinkel), PWM noch EIN");
+        }
+        else if (now - settledAt >= SERVO_PARK_SETTLE_MS)
+        {
+            powerOffNow();
+            return;
+        }
+    }
 
-    status.moving =
-        status.pan != status.targetPan ||
-        status.tilt != status.targetTilt;
+    status.moving = status.parking || !atTarget;
 
     // Ziel erreicht
 

@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define PROJECT_VERSION "V0.9.6b"
+#define PROJECT_VERSION "V0.9.7b"
 
 // Bewaehrte Pan/Tilt-Konfiguration (MCPWM).
 #define SERVO_PAN_PIN 41
@@ -12,10 +12,15 @@
 #define SERVO_MIN_ANGLE 0
 #define SERVO_MAX_ANGLE 180
 #define SERVO_START_ANGLE 90
-#define PAN_MIN_ANGLE 60
-#define PAN_MAX_ANGLE 120
-#define TILT_MIN_ANGLE 60
-#define TILT_MAX_ANGLE 120
+#define PAN_START_ANGLE 90
+#define TILT_START_ANGLE 180
+#define SERVO_CENTER_ANGLE 90
+#define SERVO_PARK_SETTLE_MS 500
+#define SERVO_LINK_TIMEOUT_MS 4000
+#define PAN_MIN_ANGLE 0
+#define PAN_MAX_ANGLE 180
+#define TILT_MIN_ANGLE 0
+#define TILT_MAX_ANGLE 180
 #define SERVO_STEP_DEGREES 2
 #define SERVO_STEP_DELAY_MS 40
 #define SERVO_COMMAND_STEP 10

@@ -7,6 +7,7 @@ struct PanTiltStatus
     bool initialized;
     bool enabled;
     bool moving;
+    bool parking; // center and switch PWM off (non-blocking)
 
     int pan;
     int tilt;
