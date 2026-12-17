@@ -1,6 +1,8 @@
 #include "ESPNow.h"
 #include "Config.h"
 #include "PanTilt.h"
+#include "JpegProtocol.h"
+#include "JpegTransfer.h"
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -31,7 +33,7 @@ static bool apply(RadioMode m){
  mode=m;st.mode=m;Serial.printf("Funkmodus: %s\n",getRadioModeName());return true;
 }
 static void receive(const uint8_t* mac,const uint8_t* data,int len){
- if(!mac||!data||!queue||memcmp(mac,CONTROLLER_MAC,6)||(len!=6&&len!=12))return;
+ if(!mac||!data||!queue||memcmp(mac,CONTROLLER_MAC,6)||(len!=6&&len!=12&&len!=sizeof(JpegWire::Request)))return;
  Rx r={};r.len=len;r.time=millis();memcpy(r.data,data,len);xQueueSend(queue,&r,0);
 }
 static bool send(const void* data,size_t n){
@@ -90,12 +92,12 @@ bool initESPNow(){
  if(!check("ESP-NOW",esp_now_init())){cleanup(false);return false;}
  esp_now_peer_info_t peer={};memcpy(peer.peer_addr,CONTROLLER_MAC,6);peer.channel=WIFI_CHANNEL;peer.ifidx=WIFI_IF_STA;
  if(!check("Peer",esp_now_add_peer(&peer))||!check("Empfang",esp_now_register_recv_cb(receive))||!apply(MODE_STANDARD)){cleanup(true);return false;}
- st.initialized=true;Serial.println("ESP-NOW V0.9.4a4 bereit (Freenove)");return true;
+ st.initialized=true;Serial.println("ESP-NOW V0.9.6b bereit (Freenove)");return true;
 }
 void updateESPNow(){
  if(!st.initialized)return;
- Rx r;while(xQueueReceive(queue,&r,0)==pdTRUE){if(r.len==6)ping(r);else servo(r);}
+ Rx r;while(xQueueReceive(queue,&r,0)==pdTRUE){if(r.len==6)ping(r);else if(r.len==12)servo(r);else handleJpegRequest(r.data,r.len,mode,st.connected&&millis()-st.lastPingTime<CONNECTION_TIMEOUT_MS);}
  if(st.connected&&millis()-st.lastPingTime>=CONNECTION_TIMEOUT_MS){st.connected=false;Serial.println("CONTROLLER OFFLINE");if(remoteMotion){stopPanTilt();remoteMotion=false;Serial.println("FERNBEWEGUNG STOP; PWM bleibt unveraendert");}}
 }
 void resetRadioStatistics(){st.receivedPings=st.sentPongs=st.sendErrors=st.modeChanges=0;Serial.println("Funkstatistik RESET");}
-void printRadioInformation(){Serial.printf("ESP-NOW V0.9.4a4 | Init: %s | %s | %s | CH:%d\nPING: %lu | PONG angenommen: %lu | Fehler: %lu | Wechsel: %lu\n",st.initialized?"JA":"NEIN",st.connected?"AKTIV":"OFFLINE",getRadioModeName(),WIFI_CHANNEL,(unsigned long)st.receivedPings,(unsigned long)st.sentPongs,(unsigned long)st.sendErrors,(unsigned long)st.modeChanges);}
+void printRadioInformation(){Serial.printf("ESP-NOW V0.9.6b | Init: %s | %s | %s | CH:%d\nPING: %lu | PONG angenommen: %lu | Fehler: %lu | Wechsel: %lu\n",st.initialized?"JA":"NEIN",st.connected?"AKTIV":"OFFLINE",getRadioModeName(),WIFI_CHANNEL,(unsigned long)st.receivedPings,(unsigned long)st.sentPongs,(unsigned long)st.sendErrors,(unsigned long)st.modeChanges);}
