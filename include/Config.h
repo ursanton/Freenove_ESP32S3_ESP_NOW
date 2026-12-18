@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define PROJECT_VERSION "V0.9.7b"
+#define PROJECT_VERSION "V1.0"
 
 // Bewaehrte Pan/Tilt-Konfiguration (MCPWM).
 #define SERVO_PAN_PIN 41
